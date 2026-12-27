@@ -145,6 +145,12 @@ public partial class UnifiedLibManager
     private void HandleReplyInit(ReplyInitPacket reply, int port, int moduleIndex)
     {
         var module = AvailableSandboxModules[moduleIndex];
+        // Failed modules never receive regular status or update packets. Confirm retries too.
+        if (!reply.eyeSuccess && !reply.expressionSuccess)
+        {
+            _sandboxServer.SendData(new EventStatusUpdatePacket { ModuleState = ModuleState.Uninitialized }, port);
+        }
+
         if (module.InitializationCompleted)
         {
             return;

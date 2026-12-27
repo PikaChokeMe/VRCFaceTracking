@@ -15,7 +15,8 @@ public partial class ModuleProcessMain
 
     private static readonly ConcurrentQueue<IpcPacket> _packetsToSend = new();
     private static Timer? _connectionTimer;
-    private static byte[]? _initializationReply;
+    private static readonly TaskCompletionSource<byte[]> _initializationReply = new();
+    private static readonly TaskCompletionSource _initializationConfirmed = new();
 
     private static void ConnectSandboxClient(int serverPortNumber, string modulePath)
     {
@@ -33,6 +34,23 @@ public partial class ModuleProcessMain
         Client.OnPacketReceivedCallback += OnClientPacketReceived;
         Logger.LogInformation("Connecting to Sandbox Server");
         Client.Connect(modulePath, cts.Token);
+
+        // Start the retry window only after the plugin has finished initializing.
+        var reply = _initializationReply.Task.WaitAsync(cts.Token).GetAwaiter().GetResult();
+        const int maxAttempts = 4;
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            if (attempt > 1)
+            {
+                Logger.LogInformation("Retrying module initialization reply (attempt {attempt})", attempt);
+            }
+            Client.SendInitializationReply(reply);
+            if (_initializationConfirmed.Task.Wait(TimeSpan.FromMilliseconds(250), cts.Token))
+            {
+                return;
+            }
+        }
+        Logger.LogWarning("No host confirmation after {attempts} initialization replies", maxAttempts);
     }
 
     private static void OnClientPacketReceived(in IpcPacket packet)
@@ -55,10 +73,12 @@ public partial class ModuleProcessMain
                 break;
 
             case IpcPacket.PacketType.EventUpdate:
+                if (!_initializationConfirmed.Task.IsCompleted) _initializationConfirmed.TrySetResult();
                 _packetsToSend.Enqueue(new ReplyUpdatePacket());
                 break;
 
             case IpcPacket.PacketType.EventUpdateStatus:
+                _initializationConfirmed.TrySetResult();
                 var updateStatus = (EventStatusUpdatePacket)packet;
                 DefModuleAssembly.TrackingModule.Status = updateStatus.ModuleState;
                 DefModuleAssembly.TrackingModule.ModuleInformation.UsingEye = updateStatus.UsingEye;
@@ -79,9 +99,9 @@ public partial class ModuleProcessMain
 
     private static void HandleInit(EventInitPacket pkt)
     {
-        if (_initializationReply is not null)
+        if (_initializationReply.Task.IsCompletedSuccessfully)
         {
-            Client.SendInitializationReply(_initializationReply);
+            Client.SendInitializationReply(_initializationReply.Task.Result);
             return;
         }
 
@@ -117,14 +137,14 @@ public partial class ModuleProcessMain
         }
 
         // Encode once so retries reuse the same icon bytes after their streams have been read.
-        _initializationReply = new ReplyInitPacket
+        var metadata = DefModuleAssembly.TrackingModule?.ModuleInformation ?? default;
+        _initializationReply.SetResult(new ReplyInitPacket
         {
             eyeSuccess            = eyeSuccess,
             expressionSuccess     = expressionSuccess,
-            ModuleInformationName = DefModuleAssembly.TrackingModule.ModuleInformation.Name,
-            IconDataStreams       = DefModuleAssembly.TrackingModule.ModuleInformation.StaticImages,
-        }.GetBytes();
-        Client.SendInitializationReply(_initializationReply);
+            ModuleInformationName = metadata.Name ?? Path.GetFileNameWithoutExtension(DefModuleAssembly.ModulePath),
+            IconDataStreams       = eyeSuccess || expressionSuccess ? metadata.StaticImages : [],
+        }.GetBytes());
     }
 
     private static void HandleTeardown()
