@@ -63,6 +63,10 @@ public class ModuleRuntimeInfo
     /// </summary>
     public bool SupportsExpressionTracking;
 
+    internal EventInitPacket? InitializationRequest;
+    internal bool InitializationCompleted;
+    internal ModuleConfigEntry? StartupConfiguration;
+
     /// <summary>
     /// Queue of packets to send
     /// </summary>

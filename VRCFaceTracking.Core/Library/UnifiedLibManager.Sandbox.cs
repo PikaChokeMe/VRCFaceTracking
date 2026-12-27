@@ -33,7 +33,7 @@ public partial class UnifiedLibManager
         switch (packet.GetPacketType())
         {
             case IpcPacket.PacketType.ReplyGetSupported:
-                HandleReplyGetSupported((ReplySupportedPacket)packet, port, moduleIndex.Value);
+                HandleReplyGetSupported((ReplySupportedPacket)packet, moduleIndex.Value);
                 break;
 
             case IpcPacket.PacketType.ReplyInit:
@@ -72,59 +72,89 @@ public partial class UnifiedLibManager
                 }
 
                 var existing = AvailableSandboxModules[i];
-                existing.SandboxProcessPort = port;
-                AvailableSandboxModules[i] = existing;
+                if (existing.SandboxProcessPort == -1)
+                {
+                    existing.SandboxProcessPort = port;
+                    _logger.LogInformation("Initializing {module}...", existing.ModuleClassName);
+                }
 
-                _logger.LogInformation("Initializing {module}...", existing.ModuleClassName);
-                AttemptSandboxedModuleInitialize(existing);
+                if (existing.SandboxProcessPort == port && !existing.InitializationCompleted)
+                {
+                    SendModuleInitializationRequest(existing);
+                }
                 return;
             }
 
+            Process process;
+            try
+            {
+                process = Process.GetProcessById(pkt.PID);
+            }
+            catch (ArgumentException)
+            {
+                return;
+            }
+
+            var previous = AvailableSandboxModules.Find(module => module.SandboxModulePath == pkt.ModulePath);
             var runtimeInfo = new ModuleRuntimeInfo
             {
                 SandboxProcessPID  = pkt.PID,
                 SandboxProcessPort = port,
                 SandboxModulePath  = pkt.ModulePath,
                 IsActive           = true,
-                Process            = Process.GetProcessById(pkt.PID),
+                Process            = process,
                 ModuleClassName    = Path.GetFileNameWithoutExtension(pkt.ModulePath),
-                ModuleInformation  = new(),
+                ModuleInformation  = new() { Priority = previous?.ModuleInformation.Priority ?? 0 },
+                StartupConfiguration = previous?.StartupConfiguration,
                 EventBus           = new(),
             };
             AvailableSandboxModules.Add(runtimeInfo);
 
             _logger.LogInformation("Initializing {module}...", runtimeInfo.ModuleClassName);
-            AttemptSandboxedModuleInitialize(runtimeInfo);
+            SendModuleInitializationRequest(runtimeInfo);
         }
     }
 
-    private async void HandleReplyGetSupported(ReplySupportedPacket reply, int port, int moduleIndex)
+    private void HandleReplyGetSupported(ReplySupportedPacket reply, int moduleIndex)
     {
         var module = AvailableSandboxModules[moduleIndex];
-        var moduleConfig = await _moduleConfigurationService.LoadModule(module.ModuleMetadata.ModuleId);
-        
+        if (module.InitializationRequest is not null)
+        {
+            if (!module.InitializationCompleted)
+            {
+                SendModuleInitializationRequest(module);
+            }
+            return;
+        }
+
+        var moduleConfig = module.StartupConfiguration;
         module.SupportsEyeTracking        = module.SupportsEyeTracking        && reply.eyeAvailable;
         module.SupportsExpressionTracking = module.SupportsExpressionTracking && reply.expressionAvailable;
 
         var initPacket = new EventInitPacket
         {
-            expressionAvailable = ExpressionStatus == ModuleState.Uninitialized && moduleConfig.ExpressionEnabled,
-            eyeAvailable        = EyeStatus == ModuleState.Uninitialized && moduleConfig.EyesEnabled,
+            expressionAvailable = ExpressionStatus == ModuleState.Uninitialized && (moduleConfig?.ExpressionEnabled ?? true),
+            eyeAvailable        = EyeStatus == ModuleState.Uninitialized && (moduleConfig?.EyesEnabled ?? true),
         };
         _logger.LogInformation("Got supported for module {module}. Expr: {expr} Eye: {eye}...",
             module.ModuleClassName, initPacket.expressionAvailable, initPacket.eyeAvailable);
-        _sandboxServer.SendData(initPacket, port);
+        module.InitializationRequest = initPacket;
+        SendModuleInitializationRequest(module);
     }
 
-    private async void HandleReplyInit(ReplyInitPacket reply, int port, int moduleIndex)
+    private void HandleReplyInit(ReplyInitPacket reply, int port, int moduleIndex)
     {
         var module = AvailableSandboxModules[moduleIndex];
-        var moduleConfig = await _moduleConfigurationService.LoadModule(module.ModuleMetadata.ModuleId);
+        if (module.InitializationCompleted)
+        {
+            return;
+        }
 
-        module.ModuleInformation.Name = reply.ModuleInformationName;
-        module.SupportsEyeTracking = module.SupportsEyeTracking && reply.eyeSuccess;
-        module.SupportsExpressionTracking =
-            module.SupportsExpressionTracking && reply.expressionSuccess;
+        module.InitializationCompleted = true;
+        var moduleConfig = module.StartupConfiguration;
+        module.ModuleInformation.Name     = reply.ModuleInformationName;
+        module.SupportsEyeTracking        = module.SupportsEyeTracking        && reply.eyeSuccess;
+        module.SupportsExpressionTracking = module.SupportsExpressionTracking && reply.expressionSuccess;
 
         _logger.LogInformation("Got init for module {module}. Eye: {eye} Expr: {expr}...",
             module.ModuleClassName, reply.eyeSuccess, reply.expressionSuccess);
@@ -229,58 +259,67 @@ public partial class UnifiedLibManager
 
     private async Task InitialiseSandboxesBase(IEnumerable<InstallableTrackingModule> modules)
     {
+        var startableModules = new List<(InstallableTrackingModule Module, ModuleConfigEntry? Configuration)>();
         foreach (var module in modules)
         {
-            var dll = module.AssemblyLoadPath;
             var config = await _moduleConfigurationService.LoadModule(module.ModuleId);
-            if (config is { ExpressionEnabled: false, EyesEnabled: false }) continue;
-            
-            try
+            if (config is not { ExpressionEnabled: false, EyesEnabled: false })
             {
-                var sandboxProcess = Process.Start(new ProcessStartInfo(
-                    _sandboxProcessPath,
-                    $"--port {_sandboxServer.Port} --module-path \"{dll}\" --parent-pid {Environment.ProcessId}")
+                startableModules.Add((module, config));
+            }
+        }
+
+        // A worker can send its hello as soon as Process.Start returns.
+        lock (AvailableSandboxModules)
+        {
+            foreach (var (module, config) in startableModules)
+            {
+                var dll = module.AssemblyLoadPath;
+                try
                 {
+                    var sandboxProcess = Process.Start(new ProcessStartInfo(
+                        _sandboxProcessPath,
+                        $"--port {_sandboxServer.Port} --module-path \"{dll}\" --parent-pid {Environment.ProcessId}")
+                    {
 #if !DEBUG
-                    CreateNoWindow = true,
-                    WindowStyle = ProcessWindowStyle.Hidden,
+                        CreateNoWindow = true,
+                        WindowStyle = ProcessWindowStyle.Hidden,
 #else
-                    RedirectStandardError = true,
-                    RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        RedirectStandardOutput = true,
 #endif
-                });
+                    });
 
 #if DEBUG
-                new Thread(() =>
-                {
-                    var output = sandboxProcess.StandardOutput.ReadToEnd()
-                               + sandboxProcess.StandardError.ReadToEnd();
-                    sandboxProcess.WaitForExit();
-                    Debug.WriteLine(output);
-                }).Start();
+                    new Thread(() =>
+                    {
+                        var output = sandboxProcess.StandardOutput.ReadToEnd()
+                                   + sandboxProcess.StandardError.ReadToEnd();
+                        sandboxProcess.WaitForExit();
+                        Debug.WriteLine(output);
+                    }).Start();
 #endif
 
-                var runtimeInfo = new ModuleRuntimeInfo
-                {
-                    SandboxProcessPID  = sandboxProcess.Id,
-                    SandboxProcessPort = -1,
-                    SandboxModulePath  = dll,
-                    IsActive           = true,
-                    Process            = sandboxProcess,
-                    ModuleClassName    = Path.GetFileNameWithoutExtension(dll),
-                    ModuleInformation  = new() {Priority = config.Priority},
-                    ModuleMetadata     = module,
-                    EventBus           = new(),
-                };
-                lock (AvailableSandboxModules)
-                {
+                    var runtimeInfo = new ModuleRuntimeInfo
+                    {
+                        SandboxProcessPID  = sandboxProcess.Id,
+                        SandboxProcessPort = -1,
+                        SandboxModulePath  = dll,
+                        IsActive           = true,
+                        Process            = sandboxProcess,
+                        ModuleClassName    = Path.GetFileNameWithoutExtension(dll),
+                        ModuleInformation  = new() { Priority = config?.Priority ?? 0 },
+                        ModuleMetadata     = module,
+                        StartupConfiguration = config,
+                        EventBus           = new(),
+                    };
                     _logger.LogDebug("Started sandbox process with dll {dllPath}", dll);
                     AvailableSandboxModules.Add(runtimeInfo);
                 }
-            }
-            catch (Exception e)
-            {
-                _logger.LogWarning("{error} Failed to start sandbox process for {path}. Skipping...", e.Message, dll);
+                catch (Exception e)
+                {
+                    _logger.LogWarning("{error} Failed to start sandbox process for {path}. Skipping...", e.Message, dll);
+                }
             }
         }
     }
@@ -314,22 +353,10 @@ public partial class UnifiedLibManager
         _moduleThreads.Add(module);
     }
 
-    private void AttemptSandboxedModuleInitialize(ModuleRuntimeInfo module)
+    private void SendModuleInitializationRequest(ModuleRuntimeInfo module)
     {
-        var packet = new EventInitGetSupported();
-
-        if (module.SandboxProcessPID != -1 && module.SandboxProcessPort > 0)
-        {
-            _sandboxServer.SendData(packet, module.SandboxProcessPort);
-        }
-        else
-        {
-            module.EventBus.Enqueue(new QueuedPacket
-            {
-                packet = packet,
-                destinationPort = module.SandboxProcessPort,
-            });
-        }
+        IpcPacket packet = module.InitializationRequest is { } request ? request : new EventInitGetSupported();
+        _sandboxServer.SendData(packet, module.SandboxProcessPort);
     }
 
     private async Task<bool> TeardownModuleSandboxed(ModuleRuntimeInfo module)

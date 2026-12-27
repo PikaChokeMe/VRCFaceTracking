@@ -19,9 +19,9 @@ public partial class ModuleProcessMain
     {
         AppDomain.CurrentDomain.ProcessExit += (_, _) =>
         {
-            Logger.LogInformation("Received SIGTERM");
+            Logger?.LogInformation("Received SIGTERM");
             WaitForPackets = false;
-            DefModuleAssembly._updateCts?.Cancel();
+            DefModuleAssembly?._updateCts?.Cancel();
             cts.Cancel();
             cts.Token.WaitHandle.WaitOne(TimeSpan.FromSeconds(5));
         };
@@ -56,8 +56,7 @@ public partial class ModuleProcessMain
         catch (Exception ex)
         {
             // So that we can catch errors
-            Logger.LogCritical($"{ex.Message}:\n{ex.StackTrace}");
-            Logger.LogCritical($"{ex.Message}");
+            Logger?.LogCritical(ex, "Module worker failed");
 #if DEBUG
             Console.ReadKey();
             Console.ReadLine();
@@ -95,6 +94,7 @@ public partial class ModuleProcessMain
 
         InitializeUnifiedTrackingToInvalidState();
 
+        DefModuleAssembly = new ModuleAssembly(Logger, LoggerFactory, modulePath);
         ConnectSandboxClient(serverPortNumber, modulePath);
 
         if (OperatingSystem.IsWindows())
@@ -102,12 +102,11 @@ public partial class ModuleProcessMain
             Core.Utils.TimeBeginPeriod(1);
         }
 
-        DefModuleAssembly = new ModuleAssembly(Logger, LoggerFactory, modulePath);
         Logger.LogInformation("Initializing {module}", Path.GetFileNameWithoutExtension(DefModuleAssembly.ModulePath));
 
         RunSandboxPumpLoop();
 
-        DefModuleAssembly._updateCts.Cancel();
+        DefModuleAssembly._updateCts?.Cancel();
 
         if (OperatingSystem.IsWindows())
         {

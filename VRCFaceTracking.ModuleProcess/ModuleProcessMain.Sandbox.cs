@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 using VRCFaceTracking.Core.Library;
 using VRCFaceTracking.Core.Sandboxing;
@@ -12,19 +13,9 @@ public partial class ModuleProcessMain
 
     public static VrcftSandboxClient Client;
 
-    private static readonly Queue<IpcPacket> _packetsToSend = new();
+    private static readonly ConcurrentQueue<IpcPacket> _packetsToSend = new();
     private static Timer? _connectionTimer;
-
-    private static readonly object _callbackLock = new();
-    private static bool _shouldCallReceive = false;
-
-    public static void QueueReceiveEvent()
-    {
-        lock (_callbackLock)
-        {
-            _shouldCallReceive = true;
-        }
-    }
+    private static byte[]? _initializationReply;
 
     private static void ConnectSandboxClient(int serverPortNumber, string modulePath)
     {
@@ -33,17 +24,15 @@ public partial class ModuleProcessMain
         // Forward log messages from this process back to the VRCFT host.
         ProxyLogger.OnLog += (level, msg) => Client.SendData(new EventLogPacket(level, msg));
 
-        Client.OnReceiveShouldBeQueued += QueueReceiveEvent;
-        Client.OnPacketReceivedCallback += OnClientPacketReceived;
-
-        Logger.LogInformation("Connecting to Sandbox Server");
-        Client.Connect(modulePath);
-
         _connectionTimer = new Timer(_ =>
         {
             Logger.LogWarning("No packets received for {timeout}s, assuming connection lost", CONNECTION_TIMEOUT);
             System.Diagnostics.Process.GetCurrentProcess().Kill();
         }, null, TimeSpan.FromSeconds(CONNECTION_TIMEOUT), Timeout.InfiniteTimeSpan);
+
+        Client.OnPacketReceivedCallback += OnClientPacketReceived;
+        Logger.LogInformation("Connecting to Sandbox Server");
+        Client.Connect(modulePath, cts.Token);
     }
 
     private static void OnClientPacketReceived(in IpcPacket packet)
@@ -81,7 +70,7 @@ public partial class ModuleProcessMain
     private static void HandleGetSupported()
     {
         var result = DefModuleAssembly.TrackingModule.Supported;
-        _packetsToSend.Enqueue(new ReplySupportedPacket
+        Client.SendData(new ReplySupportedPacket
         {
             eyeAvailable        = result.SupportsEye,
             expressionAvailable = result.SupportsExpression,
@@ -90,7 +79,13 @@ public partial class ModuleProcessMain
 
     private static void HandleInit(EventInitPacket pkt)
     {
-        bool eyeSuccess, expressionSuccess;
+        if (_initializationReply is not null)
+        {
+            Client.SendInitializationReply(_initializationReply);
+            return;
+        }
+
+        bool eyeSuccess = false, expressionSuccess = false;
         try
         {
             (eyeSuccess, expressionSuccess) = DefModuleAssembly.TrackingModule.Initialize(pkt.eyeAvailable, pkt.expressionAvailable);
@@ -98,35 +93,38 @@ public partial class ModuleProcessMain
         catch (MissingMethodException)
         {
             Logger.LogError("{moduleName} does not properly implement ExtTrackingModule. Skipping.", DefModuleAssembly.GetType().Name);
-            return;
         }
         catch (Exception e)
         {
             Logger.LogError("Exception initializing {module}. Skipping. {e}", DefModuleAssembly.GetType().Name, e);
-            return;
         }
 
-        DefModuleAssembly._updateCts = new CancellationTokenSource();
-        var thread = new Thread(() =>
+        if (eyeSuccess || expressionSuccess)
         {
-            while (!DefModuleAssembly._updateCts.IsCancellationRequested)
+            DefModuleAssembly._updateCts = new CancellationTokenSource();
+            var thread = new Thread(() =>
             {
-                DefModuleAssembly.TrackingModule.Update();
-            }
-        })
-        {
-            // Background so the CLR can terminate even if the module blocks in native code (looking at you, Vive).
-            IsBackground = true,
-        };
-        thread.Start();
+                while (!DefModuleAssembly._updateCts.IsCancellationRequested)
+                {
+                    DefModuleAssembly.TrackingModule.Update();
+                }
+            })
+            {
+                // Let the worker exit if a module blocks in native code.
+                IsBackground = true,
+            };
+            thread.Start();
+        }
 
-        _packetsToSend.Enqueue(new ReplyInitPacket
+        // Encode once so retries reuse the same icon bytes after their streams have been read.
+        _initializationReply = new ReplyInitPacket
         {
             eyeSuccess            = eyeSuccess,
             expressionSuccess     = expressionSuccess,
             ModuleInformationName = DefModuleAssembly.TrackingModule.ModuleInformation.Name,
             IconDataStreams       = DefModuleAssembly.TrackingModule.ModuleInformation.StaticImages,
-        });
+        }.GetBytes();
+        Client.SendInitializationReply(_initializationReply);
     }
 
     private static void HandleTeardown()
@@ -161,11 +159,6 @@ public partial class ModuleProcessMain
             {
                 if (pkt == null) continue;
                 Client.SendData(pkt);
-            }
-
-            if (_shouldCallReceive)
-            {
-                Client.ReceivePackets();
             }
 
             Thread.Sleep(1);

@@ -20,7 +20,6 @@ public class VrcftSandboxServer : UdpFullDuplex
 {
     private static readonly Random Random = new ();
 
-    private List<int>       _connectedClients       = new();
     private readonly ILoggerFactory _loggerFactory;
     private readonly ILogger<VrcftSandboxServer> _logger;
     public OnPacketReceived OnPacketReceived;
@@ -51,7 +50,6 @@ public class VrcftSandboxServer : UdpFullDuplex
                     _logger.LogInformation($"Received handshake from port {endpoint.Port}. Sending ACK...");
                     // Return ACK
                     SendData(in packet, in endpoint);
-                    _connectedClients.Add(endpoint.Port);
                 }
             }
             if ( OnPacketReceived != null )
